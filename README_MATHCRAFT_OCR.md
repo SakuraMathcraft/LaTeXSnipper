@@ -22,7 +22,7 @@ These commands install the standalone library into your selected Python environm
 
 The `fp32-v2` variant requires MathCraft OCR 0.3.4 or later. If PyPI offers an older version, install from a local checkout of [MathCraft-Models](https://github.com/SakuraMathcraft/MathCraft-Models). Choose one backend extra for your environment. For CPU, run the following from the repository root.
 
-+```powershell
+```powershell
 python -m pip install ".[cpu]"
 ```
 

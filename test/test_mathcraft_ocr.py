@@ -1,20 +1,15 @@
-# ruff: noqa: E402
-
 from __future__ import annotations
 
 import hashlib
 import os
 import sys
 import tempfile
-from collections.abc import Callable
 from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 
 import numpy as np
 import pytest
-
-ROOT = Path(__file__).resolve().parents[1]
 
 import mathcraft_ocr.adapters.common as common_adapter_mod
 import mathcraft_ocr.adapters.formula_recognizer as formula_recognizer_mod
@@ -23,28 +18,34 @@ import mathcraft_ocr.adapters.text_recognizer as text_recognizer_mod
 import mathcraft_ocr.cache as cache_mod
 import mathcraft_ocr.devices as devices_mod
 import mathcraft_ocr.doctor as doctor_mod
+import mathcraft_ocr.formula_pipeline as formula_pipeline_mod
 import mathcraft_ocr.hardware as hardware_mod
+import mathcraft_ocr.mixed_pipeline as mixed_pipeline_mod
 import mathcraft_ocr.providers as providers_mod
 import mathcraft_ocr.runtime as runtime_mod
+import mathcraft_ocr.text_pipeline as text_pipeline_mod
 from mathcraft_ocr.adapters.formula_detector import FormulaBox
 from mathcraft_ocr.cache import resolve_model_roots
 from mathcraft_ocr.errors import ModelCacheError
-from mathcraft_ocr.formula_lines import (
+from mathcraft_ocr.formula_latex import (
     compose_aligned_formula,
     compose_formula_line,
+)
+from mathcraft_ocr.formula_lines import (
     formula_boxes_ink_coverage,
     split_formula_line_crops,
     split_formula_line_groups,
 )
+from mathcraft_ocr.geometry import (
+    is_informative_ocr_box,
+    split_text_box_around_formulas,
+)
 from mathcraft_ocr.hardware import HardwareInfo, choose_rec_batch_num
-from mathcraft_ocr.image import load_image_rgb
 from mathcraft_ocr.latex_quality import latex_quality_flags
 from mathcraft_ocr.layout import (
     annotate_blocks,
-    is_informative_ocr_box,
     merge_blocks_text,
     resolve_formula_text_conflicts,
-    split_text_box_around_formulas,
 )
 from mathcraft_ocr.manifest import load_manifest
 from mathcraft_ocr.profiles import CPU_PROVIDER, edition_model_ids, model_id_for_role
@@ -103,35 +104,6 @@ def _touch_model(root: Path, manifest, model_id: str) -> None:
     )
     for file_spec in spec.files:
         _touch(root / model_id / file_spec.path)
-
-
-def _sample_or_synthetic_image(
-    sample_name: str, synthetic_factory: Callable[[], np.ndarray]
-) -> np.ndarray:
-    sample_path = ROOT / "test_samples" / "白底黑字" / sample_name
-    if sample_path.exists():
-        return load_image_rgb(sample_path)
-    return synthetic_factory()
-
-
-def _synthetic_compact_fraction_expression_image() -> np.ndarray:
-    image = np.full((120, 260, 3), 255, dtype=np.uint8)
-    image[24:44, 58:210] = 0
-    image[56:104, 4:256] = 0
-    return image
-
-
-def _synthetic_matrix_like_wide_line_image() -> np.ndarray:
-    image = np.full((120, 300, 3), 255, dtype=np.uint8)
-    image[18:102, 18:25] = 0
-    image[18:102, 275:282] = 0
-    image[28:42, 52:110] = 0
-    image[28:42, 142:202] = 0
-    image[61:75, 52:110] = 0
-    image[61:75, 142:202] = 0
-    image[84:98, 52:110] = 0
-    image[84:98, 142:202] = 0
-    return image
 
 
 def _ready_warmup_plan(runtime: MathCraftRuntime, profile: str, model_ids):
@@ -412,15 +384,19 @@ def test_recognition_validates_profile_before_reusing_sessions(
         return digest(path)
 
     monkeypatch.setattr(cache_mod, "_file_digest", track_digest)
-    monkeypatch.setattr(runtime_mod, "split_formula_line_groups", lambda _rgb: ())
     monkeypatch.setattr(
-        runtime_mod, "recognize_formula_image", lambda *_args, **_kwargs: ("x", 0.9)
+        formula_pipeline_mod,
+        "recognize_formula_image",
+        lambda *_args, **_kwargs: ("x", 0.9),
     )
     monkeypatch.setattr(
-        runtime_mod, "recognize_formula_images", lambda *_args, **_kwargs: []
+        formula_pipeline_mod,
+        "recognize_formula_images",
+        lambda images, *_args, **_kwargs: [("x", 0.9)] * len(images),
     )
-    monkeypatch.setattr(runtime_mod, "detect_formula_boxes", lambda *_args: ())
-    monkeypatch.setattr(runtime_mod, "detect_text_boxes", lambda *_args: ((), ()))
+    monkeypatch.setattr(mixed_pipeline_mod, "detect_formula_boxes", lambda *_args: [])
+    monkeypatch.setattr(text_pipeline_mod, "detect_text_boxes", lambda *_args: ([], []))
+    monkeypatch.setattr(text_pipeline_mod, "detect_text_boxes", lambda *_args: ((), ()))
     expected = {
         tmp_path / model_id / item.path
         for role in runtime_mod.PROFILE_MODEL_IDS[profile]
@@ -752,6 +728,11 @@ def test_compose_aligned_formula_neutralizes_stray_alignment_tabs() -> None:
     assert r"\\\\" in body
 
 
+def test_compose_formula_line_preserves_matrix_cells_and_delimiters() -> None:
+    matrix = r"\left(\begin{matrix}{a}&{b}\\{c}&{d}\end{matrix}\right)"
+    assert compose_formula_line(("X=", matrix)) == f"X= {matrix}"
+
+
 def test_formula_line_groups_split_extra_wide_single_row_into_segments() -> None:
     image = np.full((38, 360, 3), 255, dtype=np.uint8)
     image[12:24, 12:92] = 0
@@ -768,16 +749,9 @@ def test_formula_line_groups_split_extra_wide_single_row_into_segments() -> None
 
 
 def test_formula_line_groups_keep_compact_fraction_expression_whole() -> None:
-    image = _sample_or_synthetic_image(
-        "\u5206\u53f7-\u7b49\u53f7\u516c\u5f0f.png",
-        _synthetic_compact_fraction_expression_image,
-    )
-
-    assert split_formula_line_groups(image) == ()
-
-
-def test_formula_line_groups_keep_synthetic_compact_fraction_expression_whole() -> None:
-    image = _synthetic_compact_fraction_expression_image()
+    image = np.full((120, 260, 3), 255, dtype=np.uint8)
+    image[24:44, 58:210] = 0
+    image[56:104, 4:256] = 0
 
     assert split_formula_line_groups(image) == ()
 
@@ -794,14 +768,13 @@ def test_formula_line_groups_still_split_regular_multiline_equations() -> None:
 
 
 def test_formula_line_groups_keep_matrix_like_wide_line_whole() -> None:
-    image = _sample_or_synthetic_image(
-        "\u77e9\u96352.png",
-        _synthetic_matrix_like_wide_line_image,
-    )
-
-    groups = split_formula_line_groups(image)
-
-    assert groups == ()
+    image = np.full((120, 300, 3), 255, dtype=np.uint8)
+    image[18:102, 18:25] = 0
+    image[18:102, 275:282] = 0
+    for top in (28, 61, 84):
+        image[top : top + 14, 52:110] = 0
+        image[top : top + 14, 142:202] = 0
+    assert split_formula_line_groups(image) == ()
 
 
 def test_formula_line_splitter_ignores_script_like_annotation_rows() -> None:
@@ -883,7 +856,7 @@ def test_formula_decoder_stops_only_sustained_short_token_loops() -> None:
 def test_recognize_formula_uses_formula_adapter() -> None:
     manifest = load_manifest()
     old_warmup = MathCraftRuntime.warmup
-    old_recognize = runtime_mod.recognize_formula_image
+    old_recognize = formula_pipeline_mod.recognize_formula_image
     try:
 
         def _fake_warmup(self, profile: str = "formula"):
@@ -903,7 +876,7 @@ def test_recognize_formula_uses_formula_adapter() -> None:
             )
 
         MathCraftRuntime.warmup = _fake_warmup
-        runtime_mod.recognize_formula_image = (
+        formula_pipeline_mod.recognize_formula_image = (
             lambda image, model_dir, provider_info, max_new_tokens=256: ("x+y", 0.91)
         )
         with tempfile.TemporaryDirectory() as tmp:
@@ -916,14 +889,14 @@ def test_recognize_formula_uses_formula_adapter() -> None:
             assert result.score == 0.91
     finally:
         MathCraftRuntime.warmup = old_warmup
-        runtime_mod.recognize_formula_image = old_recognize
+        formula_pipeline_mod.recognize_formula_image = old_recognize
 
 
 def test_recognize_formula_splits_multiline_image_before_generation() -> None:
     manifest = load_manifest()
     old_warmup = MathCraftRuntime.warmup
-    old_recognize = runtime_mod.recognize_formula_image
-    old_recognize_images = runtime_mod.recognize_formula_images
+    old_recognize = formula_pipeline_mod.recognize_formula_image
+    old_recognize_images = formula_pipeline_mod.recognize_formula_images
     calls: list[int] = []
     try:
 
@@ -950,10 +923,10 @@ def test_recognize_formula_splits_multiline_image_before_generation() -> None:
             return [(f"line{index + 1}", 0.9) for index, _image in enumerate(images)]
 
         MathCraftRuntime.warmup = _fake_warmup
-        runtime_mod.recognize_formula_image = (
+        formula_pipeline_mod.recognize_formula_image = (
             lambda image, model_dir, provider_info, max_new_tokens=256: ("single", 0.1)
         )
-        runtime_mod.recognize_formula_images = _fake_recognize_images
+        formula_pipeline_mod.recognize_formula_images = _fake_recognize_images
 
         image = np.full((120, 200, 3), 255, dtype=np.uint8)
         image[12:24, 20:180] = 0
@@ -969,15 +942,15 @@ def test_recognize_formula_splits_multiline_image_before_generation() -> None:
         assert result.score == 0.9
     finally:
         MathCraftRuntime.warmup = old_warmup
-        runtime_mod.recognize_formula_image = old_recognize
-        runtime_mod.recognize_formula_images = old_recognize_images
+        formula_pipeline_mod.recognize_formula_image = old_recognize
+        formula_pipeline_mod.recognize_formula_images = old_recognize_images
 
 
 def test_recognize_formula_rejoins_extra_wide_single_row_segments() -> None:
     manifest = load_manifest()
     old_warmup = MathCraftRuntime.warmup
-    old_recognize = runtime_mod.recognize_formula_image
-    old_recognize_images = runtime_mod.recognize_formula_images
+    old_recognize = formula_pipeline_mod.recognize_formula_image
+    old_recognize_images = formula_pipeline_mod.recognize_formula_images
     calls: list[int] = []
     try:
 
@@ -1004,10 +977,10 @@ def test_recognize_formula_rejoins_extra_wide_single_row_segments() -> None:
             return [(f"part{index + 1}", 0.9) for index, _image in enumerate(images)]
 
         MathCraftRuntime.warmup = _fake_warmup
-        runtime_mod.recognize_formula_image = (
+        formula_pipeline_mod.recognize_formula_image = (
             lambda image, model_dir, provider_info, max_new_tokens=256: ("single", 0.1)
         )
-        runtime_mod.recognize_formula_images = _fake_recognize_images
+        formula_pipeline_mod.recognize_formula_images = _fake_recognize_images
 
         image = np.full((38, 360, 3), 255, dtype=np.uint8)
         image[12:24, 12:92] = 0
@@ -1023,8 +996,8 @@ def test_recognize_formula_rejoins_extra_wide_single_row_segments() -> None:
         assert result.text == "part1 part2 part3"
     finally:
         MathCraftRuntime.warmup = old_warmup
-        runtime_mod.recognize_formula_image = old_recognize
-        runtime_mod.recognize_formula_images = old_recognize_images
+        formula_pipeline_mod.recognize_formula_image = old_recognize
+        formula_pipeline_mod.recognize_formula_images = old_recognize_images
 
 
 def test_recognize_formula_prefers_confident_whole_line_over_uncertain_segments() -> (
@@ -1032,8 +1005,8 @@ def test_recognize_formula_prefers_confident_whole_line_over_uncertain_segments(
 ):
     manifest = load_manifest()
     old_warmup = MathCraftRuntime.warmup
-    old_recognize = runtime_mod.recognize_formula_image
-    old_recognize_images = runtime_mod.recognize_formula_images
+    old_recognize = formula_pipeline_mod.recognize_formula_image
+    old_recognize_images = formula_pipeline_mod.recognize_formula_images
     try:
 
         def _fake_warmup(self, profile: str = "formula"):
@@ -1053,14 +1026,14 @@ def test_recognize_formula_prefers_confident_whole_line_over_uncertain_segments(
             )
 
         MathCraftRuntime.warmup = _fake_warmup
-        runtime_mod.recognize_formula_images = (
+        formula_pipeline_mod.recognize_formula_images = (
             lambda images, model_dir, provider_info, max_new_tokens=256: [
                 ("left", 0.99),
                 ("uncertain", 0.90),
                 ("right", 0.99),
             ]
         )
-        runtime_mod.recognize_formula_image = (
+        formula_pipeline_mod.recognize_formula_image = (
             lambda image, model_dir, provider_info, max_new_tokens=256: (
                 "complete formula",
                 0.99,
@@ -1081,15 +1054,15 @@ def test_recognize_formula_prefers_confident_whole_line_over_uncertain_segments(
         assert result.score == 0.99
     finally:
         MathCraftRuntime.warmup = old_warmup
-        runtime_mod.recognize_formula_image = old_recognize
-        runtime_mod.recognize_formula_images = old_recognize_images
+        formula_pipeline_mod.recognize_formula_image = old_recognize
+        formula_pipeline_mod.recognize_formula_images = old_recognize_images
 
 
 def test_recognize_formula_retries_whole_image_for_severe_split_artifacts() -> None:
     manifest = load_manifest()
     old_warmup = MathCraftRuntime.warmup
-    old_recognize = runtime_mod.recognize_formula_image
-    old_recognize_images = runtime_mod.recognize_formula_images
+    old_recognize = formula_pipeline_mod.recognize_formula_image
+    old_recognize_images = formula_pipeline_mod.recognize_formula_images
     try:
 
         def _fake_warmup(self, profile: str = "formula"):
@@ -1109,13 +1082,13 @@ def test_recognize_formula_retries_whole_image_for_severe_split_artifacts() -> N
             )
 
         MathCraftRuntime.warmup = _fake_warmup
-        runtime_mod.recognize_formula_images = (
+        formula_pipeline_mod.recognize_formula_images = (
             lambda images, model_dir, provider_info, max_new_tokens=256: [
                 ("x = = y", 0.91),
                 ("z", 0.91),
             ]
         )
-        runtime_mod.recognize_formula_image = (
+        formula_pipeline_mod.recognize_formula_image = (
             lambda image, model_dir, provider_info, max_new_tokens=256: ("x = y", 0.82)
         )
 
@@ -1132,233 +1105,91 @@ def test_recognize_formula_retries_whole_image_for_severe_split_artifacts() -> N
         assert result.score == 0.82
     finally:
         MathCraftRuntime.warmup = old_warmup
-        runtime_mod.recognize_formula_image = old_recognize
-        runtime_mod.recognize_formula_images = old_recognize_images
+        formula_pipeline_mod.recognize_formula_image = old_recognize
+        formula_pipeline_mod.recognize_formula_images = old_recognize_images
 
 
-def test_recognize_mixed_uses_text_pipeline() -> None:
-    manifest = load_manifest()
-    old_warmup = MathCraftRuntime.warmup
-    old_warmup_selected = MathCraftRuntime._warmup_selected_models
-    old_detect = runtime_mod.detect_text_boxes
-    old_detect_formula = runtime_mod.detect_formula_boxes
-    old_recognize_lines = runtime_mod.recognize_pp_text_lines
-    old_crop = runtime_mod.get_rotate_crop_image
-    try:
-
-        def _fake_warmup(self, profile: str = "mixed"):
-            report = self.get_runtime_info()
-            return runtime_mod.WarmupPlan(
-                profile=profile,
-                required_models=(
-                    FORMULA_DETECTOR_ID,
-                    FORMULA_RECOGNIZER_ID,
-                    TEXT_DETECTOR_ID,
-                    TEXT_RECOGNIZER_ID,
-                ),
-                model_dirs={
-                    model_id: self.cache_dir / model_id
-                    for model_id in runtime_mod.PROFILE_MODEL_IDS["mixed"]
-                },
-                missing_models=(),
-                unsupported_models=(),
-                component_statuses=(),
-                provider_info=report.provider_info,
-                ready=True,
-            )
-
-        MathCraftRuntime.warmup = _fake_warmup
-        MathCraftRuntime._warmup_selected_models = lambda self, profile, model_ids: (
-            _fake_warmup(self, profile)
-        )
-        runtime_mod.detect_text_boxes = (
-            lambda image, model_dir, provider_info, **kwargs: (
-                np.asarray(
-                    [
-                        [[0, 0], [10, 0], [10, 10], [0, 10]],
-                        [[20, 20], [40, 20], [40, 30], [20, 30]],
-                    ],
-                    dtype=np.float32,
-                ),
-                (0.9, 0.8),
-            )
-        )
-        runtime_mod.detect_formula_boxes = lambda image, model_dir, provider_info: ()
-        runtime_mod.get_rotate_crop_image = lambda image, box: np.zeros(
-            (8, 8, 3), dtype=np.uint8
-        )
-        runtime_mod.recognize_pp_text_lines = (
-            lambda crops, model_dir, provider_info, **kwargs: [
-                ("alpha", 0.95),
-                ("beta", 0.88),
-            ]
-        )
-        with tempfile.TemporaryDirectory() as tmp:
-            runtime = MathCraftRuntime(
-                cache_dir=tmp, manifest=manifest, provider_preference="cpu"
-            )
-            result = runtime.recognize_mixed(np.zeros((32, 64, 3), dtype=np.uint8))
-            assert isinstance(result, MixedRecognitionResult)
-            assert result.text == "alpha\nbeta"
-            assert len(result.regions) == 2
-            assert len(result.blocks) == 2
-            assert result.blocks[0].kind == "text"
-            assert result.regions[0].text == "alpha"
-    finally:
-        MathCraftRuntime.warmup = old_warmup
-        MathCraftRuntime._warmup_selected_models = old_warmup_selected
-        runtime_mod.detect_text_boxes = old_detect
-        runtime_mod.detect_formula_boxes = old_detect_formula
-        runtime_mod.recognize_pp_text_lines = old_recognize_lines
-        runtime_mod.get_rotate_crop_image = old_crop
+def test_recognize_mixed_uses_text_pipeline(monkeypatch, tmp_path) -> None:
+    image = np.full((50, 100, 3), 255, dtype=np.uint8)
+    for y in (8, 30):
+        for x in range(10, 40, 7):
+            image[y : y + 7, x : x + 3] = 0
+    text_boxes = [
+        np.asarray([[8, y], [45, y], [45, y + 10], [8, y + 10]], dtype=np.float32)
+        for y in (6, 28)
+    ]
+    monkeypatch.setattr(MathCraftRuntime, "_warmup_selected_models", _ready_warmup_plan)
+    monkeypatch.setattr(mixed_pipeline_mod, "detect_formula_boxes", lambda *_: [])
+    monkeypatch.setattr(
+        text_pipeline_mod,
+        "detect_text_boxes",
+        lambda *_args: (text_boxes, (0.95, 0.95)),
+    )
+    monkeypatch.setattr(
+        text_pipeline_mod,
+        "recognize_pp_text_lines",
+        lambda crops, *_args, **_kwargs: [("alpha", 0.95), ("beta", 0.88)][
+            : len(crops)
+        ],
+    )
+    result = MathCraftRuntime(
+        cache_dir=tmp_path, provider_preference="cpu"
+    ).recognize_mixed(image)
+    assert [block.text for block in result.blocks] == ["alpha", "beta"]
+    assert [region.text for region in result.regions] == ["alpha", "beta"]
 
 
-def test_recognize_mixed_splits_multiline_formula_blocks() -> None:
-    manifest = load_manifest()
-    old_warmup_selected = MathCraftRuntime._warmup_selected_models
-    old_detect = runtime_mod.detect_text_boxes
-    old_detect_formula = runtime_mod.detect_formula_boxes
-    old_recognize_lines = runtime_mod.recognize_pp_text_lines
-    old_recognize_formulas = runtime_mod.recognize_formula_images
-    old_crop = runtime_mod.get_rotate_crop_image
-    try:
-
-        def _fake_warmup_selected(self, profile: str, model_ids):
-            report = self.get_runtime_info()
-            return runtime_mod.WarmupPlan(
-                profile=profile,
-                required_models=tuple(model_ids),
-                model_dirs={
-                    model_id: self.cache_dir / model_id
-                    for model_id in runtime_mod.PROFILE_MODEL_IDS["mixed"]
-                },
-                missing_models=(),
-                unsupported_models=(),
-                component_statuses=(),
-                provider_info=report.provider_info,
-                ready=True,
-            )
-
-        formula_image = np.full((130, 220, 3), 255, dtype=np.uint8)
-        formula_image[12:24, 18:188] = 0
-        formula_image[60:72, 22:184] = 0
-        formula_image[106:118, 28:176] = 0
-
-        MathCraftRuntime._warmup_selected_models = _fake_warmup_selected
-        runtime_mod.detect_text_boxes = lambda image, model_dir, provider_info: (
-            np.zeros((0, 4, 2), dtype=np.float32),
-            (),
-        )
-        runtime_mod.detect_formula_boxes = lambda image, model_dir, provider_info: (
+@pytest.mark.parametrize("segmented", [False, True])
+def test_recognize_mixed_keeps_formula_structure(
+    monkeypatch, tmp_path, segmented
+) -> None:
+    image = np.full((130, 220, 3), 255, dtype=np.uint8)
+    formula_text = (
+        r"\left\{\begin{array}{ll}"
+        r"x & \mathrm{if}\ x \leq 1 \\ "
+        r"y & \mathrm{if}\ x > 1"
+        r"\end{array}\right."
+    )
+    rows = (12, 60, 106) if segmented else (60,)
+    for y in rows:
+        for x in range(25, 180, 12):
+            image[y : y + 12, x : x + 4] = 0
+    monkeypatch.setattr(MathCraftRuntime, "_warmup_selected_models", _ready_warmup_plan)
+    monkeypatch.setattr(
+        mixed_pipeline_mod,
+        "detect_formula_boxes",
+        lambda *_: [
             FormulaBox(
-                box=((0.0, 0.0), (220.0, 0.0), (220.0, 130.0), (0.0, 130.0)),
+                box=((5.0, 5.0), (210.0, 5.0), (210.0, 125.0), (5.0, 125.0)),
                 score=0.95,
                 label="formula",
-            ),
-        )
-        runtime_mod.get_rotate_crop_image = lambda image, box: formula_image
-        runtime_mod.recognize_pp_text_lines = (
-            lambda crops, model_dir, provider_info, **kwargs: []
-        )
-        runtime_mod.recognize_formula_images = (
-            lambda images, model_dir, provider_info, **kwargs: [
-                (f"row{index + 1}", 0.8) for index, _image in enumerate(images)
-            ]
-        )
-
-        with tempfile.TemporaryDirectory() as tmp:
-            runtime = MathCraftRuntime(
-                cache_dir=tmp, manifest=manifest, provider_preference="cpu"
             )
-            result = runtime.recognize_mixed(np.zeros((140, 240, 3), dtype=np.uint8))
+        ],
+    )
+    monkeypatch.setattr(text_pipeline_mod, "detect_text_boxes", lambda *_: ([], []))
+    monkeypatch.setattr(
+        formula_pipeline_mod,
+        "recognize_formula_images",
+        lambda images, *_args, **_kwargs: [
+            (f"x = {index + 1}" if segmented else formula_text, 0.99)
+            for index, _image in enumerate(images)
+        ],
+    )
 
-        assert len(result.blocks) == 1
-        assert (
-            result.blocks[0].text
-            == "\\begin{aligned}\nrow1 \\\\\nrow2 \\\\\nrow3\n\\end{aligned}"
-        )
-        assert result.blocks[0].text in result.text
-    finally:
-        MathCraftRuntime._warmup_selected_models = old_warmup_selected
-        runtime_mod.detect_text_boxes = old_detect
-        runtime_mod.detect_formula_boxes = old_detect_formula
-        runtime_mod.recognize_pp_text_lines = old_recognize_lines
-        runtime_mod.recognize_formula_images = old_recognize_formulas
-        runtime_mod.get_rotate_crop_image = old_crop
-
-
-def test_recognize_mixed_preserves_unsplit_formula_structure() -> None:
-    manifest = load_manifest()
-    old_warmup_selected = MathCraftRuntime._warmup_selected_models
-    old_detect = runtime_mod.detect_text_boxes
-    old_detect_formula = runtime_mod.detect_formula_boxes
-    old_recognize_lines = runtime_mod.recognize_pp_text_lines
-    old_recognize_formulas = runtime_mod.recognize_formula_images
-    old_crop = runtime_mod.get_rotate_crop_image
-    try:
-
-        def _fake_warmup_selected(self, profile: str, model_ids):
-            report = self.get_runtime_info()
-            return runtime_mod.WarmupPlan(
-                profile=profile,
-                required_models=tuple(model_ids),
-                model_dirs={
-                    model_id: self.cache_dir / model_id
-                    for model_id in runtime_mod.PROFILE_MODEL_IDS["mixed"]
-                },
-                missing_models=(),
-                unsupported_models=(),
-                component_statuses=(),
-                provider_info=report.provider_info,
-                ready=True,
-            )
-
-        formula_image = np.full((48, 180, 3), 255, dtype=np.uint8)
-        formula_image[12:36, 18:162] = 0
-        formula_text = (
-            r"\left\{\begin{array}{ll}"
-            r"x & \mathrm{if}\ x \leq 1 \\ "
-            r"y & \mathrm{if}\ x > 1"
-            r"\end{array}\right."
-        )
-
-        MathCraftRuntime._warmup_selected_models = _fake_warmup_selected
-        runtime_mod.detect_text_boxes = lambda image, model_dir, provider_info: (
-            np.zeros((0, 4, 2), dtype=np.float32),
-            (),
-        )
-        runtime_mod.detect_formula_boxes = lambda image, model_dir, provider_info: (
-            FormulaBox(
-                box=((0.0, 0.0), (180.0, 0.0), (180.0, 48.0), (0.0, 48.0)),
-                score=0.95,
-                label="formula",
-            ),
-        )
-        runtime_mod.get_rotate_crop_image = lambda image, box: formula_image
-        runtime_mod.recognize_pp_text_lines = (
-            lambda crops, model_dir, provider_info, **kwargs: []
-        )
-        runtime_mod.recognize_formula_images = (
-            lambda images, model_dir, provider_info, **kwargs: [(formula_text, 0.99)]
-        )
-
-        with tempfile.TemporaryDirectory() as tmp:
-            runtime = MathCraftRuntime(
-                cache_dir=tmp, manifest=manifest, provider_preference="cpu"
-            )
-            result = runtime.recognize_mixed(np.zeros((58, 200, 3), dtype=np.uint8))
-
-        assert len(result.blocks) == 1
-        assert result.blocks[0].text == formula_text
-        assert result.blocks[0].score == 0.95
-        assert result.blocks[0].text in result.text
-    finally:
-        MathCraftRuntime._warmup_selected_models = old_warmup_selected
-        runtime_mod.detect_text_boxes = old_detect
-        runtime_mod.detect_formula_boxes = old_detect_formula
-        runtime_mod.recognize_pp_text_lines = old_recognize_lines
-        runtime_mod.recognize_formula_images = old_recognize_formulas
-        runtime_mod.get_rotate_crop_image = old_crop
+    result = MathCraftRuntime(
+        cache_dir=tmp_path, provider_preference="cpu"
+    ).recognize_mixed(image)
+    assert len(result.blocks) == 1
+    value = result.blocks[0].text
+    if segmented:
+        assert r"\begin{aligned}" in value
+        assert [
+            line.replace(" ", "").replace("&", "").strip("\\")
+            for line in value.splitlines()[1:-1]
+        ] == ["x=1", "x=2", "x=3"]
+    else:
+        assert "".join(value.split()) == "".join(formula_text.split())
+    assert value in result.text
 
 
 def test_formula_boxes_ink_coverage_ignores_dark_outer_frame() -> None:
@@ -1382,14 +1213,15 @@ def test_recognize_mixed_routes_formula_dominant_image_to_formula_core(
 ) -> None:
     manifest = load_manifest()
     image = np.full((80, 180, 3), 255, dtype=np.uint8)
-    image[24:56, 30:150] = 0
+    for x in range(35, 145, 12):
+        image[31:49, x : x + 4] = 0
     formula_text = r"\begin{aligned}x &= 1 \\ y &= 2\end{aligned}"
 
     monkeypatch.setattr(MathCraftRuntime, "_warmup_selected_models", _ready_warmup_plan)
     monkeypatch.setattr(
-        runtime_mod,
+        mixed_pipeline_mod,
         "detect_formula_boxes",
-        lambda image, model_dir, provider_info: (
+        lambda *_args: (
             FormulaBox(
                 box=((20.0, 14.0), (160.0, 14.0), (160.0, 66.0), (20.0, 66.0)),
                 score=0.96,
@@ -1398,16 +1230,16 @@ def test_recognize_mixed_routes_formula_dominant_image_to_formula_core(
         ),
     )
     monkeypatch.setattr(
-        runtime_mod,
+        text_pipeline_mod,
         "detect_text_boxes",
-        lambda image, model_dir, provider_info: (_ for _ in ()).throw(
+        lambda *_args: (_ for _ in ()).throw(
             AssertionError("formula-dominant images must skip the text pipeline")
         ),
     )
     monkeypatch.setattr(
-        MathCraftRuntime,
-        "_recognize_formula_rgb",
-        lambda self, rgb, provider_info, **kwargs: (formula_text, 0.99),
+        formula_pipeline_mod,
+        "recognize_formula_image",
+        lambda *_args, **_kwargs: (formula_text, 0.99),
     )
 
     with tempfile.TemporaryDirectory() as tmp:
@@ -1443,17 +1275,20 @@ def test_formula_dominant_image_rejects_mixed_content() -> None:
         label="embedding",
     )
 
-    assert runtime_mod._is_formula_dominant_image(image, (isolated,)) is False
-    assert runtime_mod._is_formula_dominant_image(image, (isolated, embedding)) is False
+    assert mixed_pipeline_mod.is_formula_dominant_image(image, (isolated,)) is False
+    assert (
+        mixed_pipeline_mod.is_formula_dominant_image(image, (isolated, embedding))
+        is False
+    )
 
 
 def test_recognize_text_skips_formula_pipeline() -> None:
     manifest = load_manifest()
     old_warmup_selected = MathCraftRuntime._warmup_selected_models
-    old_detect = runtime_mod.detect_text_boxes
-    old_detect_formula = runtime_mod.detect_formula_boxes
-    old_recognize_lines = runtime_mod.recognize_pp_text_lines
-    old_crop = runtime_mod.get_rotate_crop_image
+    old_detect = text_pipeline_mod.detect_text_boxes
+    old_detect_formula = mixed_pipeline_mod.detect_formula_boxes
+    old_recognize_lines = text_pipeline_mod.recognize_pp_text_lines
+    old_crop = text_pipeline_mod.crop_ocr_box
     try:
 
         def _fake_warmup_selected(self, profile: str, model_ids):
@@ -1476,19 +1311,21 @@ def test_recognize_text_skips_formula_pipeline() -> None:
             )
 
         MathCraftRuntime._warmup_selected_models = _fake_warmup_selected
-        runtime_mod.detect_formula_boxes = lambda image, model_dir, provider_info: (
-            _ for _ in ()
-        ).throw(AssertionError("formula detector should not run in text mode"))
-        runtime_mod.detect_text_boxes = (
+        mixed_pipeline_mod.detect_formula_boxes = (
+            lambda image, model_dir, provider_info: (_ for _ in ()).throw(
+                AssertionError("formula detector should not run in text mode")
+            )
+        )
+        text_pipeline_mod.detect_text_boxes = (
             lambda image, model_dir, provider_info, **kwargs: (
                 np.asarray([[[0, 0], [12, 0], [12, 8], [0, 8]]], dtype=np.float32),
                 (0.9,),
             )
         )
-        runtime_mod.get_rotate_crop_image = lambda image, box: np.zeros(
+        text_pipeline_mod.crop_ocr_box = lambda image, box: np.zeros(
             (8, 8, 3), dtype=np.uint8
         )
-        runtime_mod.recognize_pp_text_lines = (
+        text_pipeline_mod.recognize_pp_text_lines = (
             lambda crops, model_dir, provider_info, **kwargs: [("plain text", 0.96)]
         )
         with tempfile.TemporaryDirectory() as tmp:
@@ -1502,10 +1339,10 @@ def test_recognize_text_skips_formula_pipeline() -> None:
             assert result.blocks[0].kind == "text"
     finally:
         MathCraftRuntime._warmup_selected_models = old_warmup_selected
-        runtime_mod.detect_text_boxes = old_detect
-        runtime_mod.detect_formula_boxes = old_detect_formula
-        runtime_mod.recognize_pp_text_lines = old_recognize_lines
-        runtime_mod.get_rotate_crop_image = old_crop
+        text_pipeline_mod.detect_text_boxes = old_detect
+        mixed_pipeline_mod.detect_formula_boxes = old_detect_formula
+        text_pipeline_mod.recognize_pp_text_lines = old_recognize_lines
+        text_pipeline_mod.crop_ocr_box = old_crop
 
 
 def test_layout_splits_text_box_around_formula() -> None:

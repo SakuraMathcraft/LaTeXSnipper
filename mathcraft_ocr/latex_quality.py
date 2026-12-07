@@ -38,8 +38,12 @@ def latex_quality_flags(text: str) -> tuple[str, ...]:
     return tuple(sorted(flags))
 
 
+def severe_latex_quality_flags(text: str) -> set[str]:
+    return set(latex_quality_flags(text)) & SEVERE_LATEX_QUALITY_FLAGS
+
+
 def has_severe_latex_quality_issue(text: str) -> bool:
-    return bool(set(latex_quality_flags(text)) & SEVERE_LATEX_QUALITY_FLAGS)
+    return bool(severe_latex_quality_flags(text))
 
 
 def _has_repeated_token_run(text: str) -> bool:

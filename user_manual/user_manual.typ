@@ -103,7 +103,7 @@
   #v(0.3em)
   #text(size: 12pt)[用户手册]
   #v(0.4em)
-  #text(size: 9pt, fill: rgb("#888888"))[适用于 v3.4.0-LTS]
+  #text(size: 9pt, fill: rgb("#888888"))[适用于 v3.5.0-LTS]
   #v(0.6em)
   #line(length: 30%, stroke: 0.5pt + rgb("#CCCCCC"))
   #v(1em)
@@ -2214,7 +2214,7 @@ python -m mathcraft_ocr ocr page.png --profile mixed --provider auto --output re
 
 #heading(level: 1)[模型集与识别配置] <sec-mathcraft-models>
 
-MathCraft OCR 运行时版本为 `0.3.4`，桌面模型来自 #link("https://github.com/SakuraMathcraft/MathCraft-Models/releases/tag/v2.0.0")[MathCraft Models v2.0.0]。每种桌面发行版都包含以下模型组件，两版共用文字模型：
+MathCraft OCR 运行时版本为 `0.3.5`，桌面模型来自 #link("https://github.com/SakuraMathcraft/MathCraft-Models/releases/tag/v2.0.0")[MathCraft Models v2.0.0]。每种桌面发行版都包含以下模型组件，两版共用文字模型：
 
 #block(
   inset: 12pt,

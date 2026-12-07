@@ -5,12 +5,13 @@ from dataclasses import dataclass, replace
 
 import numpy as np
 
+from .geometry import (
+    box_to_xyxy,
+    overlap_ratio,
+    union_box,
+    y_overlap_ratio,
+)
 from .results import Box4P, MathCraftBlock
-
-
-@dataclass(frozen=True)
-class TextSegment:
-    box: Box4P
 
 
 @dataclass(frozen=True)
@@ -57,151 +58,6 @@ _RUNNING_HEADER_RE = re.compile(
 _TERMINAL_RE = re.compile(r"[.!?。！？\)]\s*$")
 
 
-def box_to_xyxy(box: Box4P) -> tuple[float, float, float, float]:
-    xs = [point[0] for point in box]
-    ys = [point[1] for point in box]
-    return min(xs), min(ys), max(xs), max(ys)
-
-
-def xyxy_to_box(x1: float, y1: float, x2: float, y2: float) -> Box4P:
-    return ((x1, y1), (x2, y1), (x2, y2), (x1, y2))
-
-
-def points_to_box(points) -> Box4P:
-    array = np.asarray(points, dtype=np.float32)
-    x1 = float(np.min(array[:, 0]))
-    y1 = float(np.min(array[:, 1]))
-    x2 = float(np.max(array[:, 0]))
-    y2 = float(np.max(array[:, 1]))
-    return xyxy_to_box(x1, y1, x2, y2)
-
-
-def box_to_points(box: Box4P) -> np.ndarray:
-    return np.asarray(box, dtype=np.float32)
-
-
-def box_area(box: Box4P) -> float:
-    x1, y1, x2, y2 = box_to_xyxy(box)
-    return max(0.0, x2 - x1) * max(0.0, y2 - y1)
-
-
-def intersection_area(first: Box4P, second: Box4P) -> float:
-    ax1, ay1, ax2, ay2 = box_to_xyxy(first)
-    bx1, by1, bx2, by2 = box_to_xyxy(second)
-    width = max(0.0, min(ax2, bx2) - max(ax1, bx1))
-    height = max(0.0, min(ay2, by2) - max(ay1, by1))
-    return width * height
-
-
-def overlap_ratio(first: Box4P, second: Box4P, *, denominator: str = "first") -> float:
-    denom_box = first if denominator == "first" else second
-    area = box_area(denom_box)
-    if area <= 0:
-        return 0.0
-    return intersection_area(first, second) / area
-
-
-def y_overlap_ratio(first: Box4P, second: Box4P) -> float:
-    _ax1, ay1, _ax2, ay2 = box_to_xyxy(first)
-    _bx1, by1, _bx2, by2 = box_to_xyxy(second)
-    overlap = max(0.0, min(ay2, by2) - max(ay1, by1))
-    height = max(1.0, min(ay2 - ay1, by2 - by1))
-    return overlap / height
-
-
-def mask_boxes(
-    image_rgb: np.ndarray,
-    boxes: tuple[Box4P, ...] | list[Box4P],
-    *,
-    margin: int = 1,
-) -> np.ndarray:
-    masked = image_rgb.copy()
-    height, width = masked.shape[:2]
-    for box in boxes:
-        x1, y1, x2, y2 = box_to_xyxy(box)
-        left = max(0, int(x1) - margin)
-        top = max(0, int(y1) - margin)
-        right = min(width, int(x2) + margin)
-        bottom = min(height, int(y2) + margin)
-        if right > left and bottom > top:
-            masked[top:bottom, left:right, :] = 255
-    return masked
-
-
-def is_informative_ocr_box(
-    image: np.ndarray,
-    box: Box4P,
-    *,
-    min_width: float = 6.0,
-    min_height: float = 6.0,
-    min_area: float = 48.0,
-    blank_mean_threshold: float = 249.0,
-    blank_std_threshold: float = 4.0,
-) -> bool:
-    x1, y1, x2, y2 = box_to_xyxy(box)
-    width = x2 - x1
-    height = y2 - y1
-    if width < min_width or height < min_height or width * height < min_area:
-        return False
-    img_h, img_w = image.shape[:2]
-    left = max(0, int(np.floor(x1)))
-    top = max(0, int(np.floor(y1)))
-    right = min(img_w, int(np.ceil(x2)))
-    bottom = min(img_h, int(np.ceil(y2)))
-    if right <= left or bottom <= top:
-        return False
-    crop = image[top:bottom, left:right]
-    if crop.size == 0:
-        return False
-    if (
-        float(np.mean(crop)) >= blank_mean_threshold
-        and float(np.std(crop)) <= blank_std_threshold
-    ):
-        return False
-    return True
-
-
-def split_text_box_around_formulas(
-    text_box: Box4P,
-    formula_boxes: tuple[Box4P, ...] | list[Box4P],
-    *,
-    overlap_threshold: float = 0.1,
-    min_width: float = 8.0,
-) -> tuple[TextSegment, ...]:
-    text_x1, text_y1, text_x2, text_y2 = box_to_xyxy(text_box)
-    intervals = [(text_x1, text_x2)]
-    relevant_formulas = sorted(
-        (
-            formula_box
-            for formula_box in formula_boxes
-            if overlap_ratio(text_box, formula_box) >= overlap_threshold
-            or y_overlap_ratio(text_box, formula_box) >= 0.6
-        ),
-        key=lambda box: box_to_xyxy(box)[0],
-    )
-    for formula_box in relevant_formulas:
-        fx1, _fy1, fx2, _fy2 = box_to_xyxy(formula_box)
-        next_intervals: list[tuple[float, float]] = []
-        for start, end in intervals:
-            if fx2 <= start or fx1 >= end:
-                next_intervals.append((start, end))
-                continue
-            left_end = max(start, min(end, fx1))
-            right_start = min(end, max(start, fx2))
-            if left_end - start >= min_width:
-                next_intervals.append((start, left_end))
-            if end - right_start >= min_width:
-                next_intervals.append((right_start, end))
-        intervals = next_intervals
-        if not intervals:
-            break
-    return tuple(
-        TextSegment(box=xyxy_to_box(start, text_y1, end, text_y2))
-        for start, end in intervals
-        if end - start >= min_width
-    )
-
-
 def resolve_formula_text_conflicts(
     blocks: tuple[MathCraftBlock, ...] | list[MathCraftBlock],
     *,
@@ -231,10 +87,10 @@ def resolve_formula_text_conflicts(
 
         text = block.text.strip()
         adjacent = _is_formula_adjacent(block, formula_blocks, image_size=image_size)
-        if _is_formula_label_text(text) and adjacent:
+        if is_formula_label_text(text) and adjacent:
             resolved.append(replace(block, role=block.role or "formula_label"))
             continue
-        if _is_formula_anchor_text(text) and adjacent:
+        if is_formula_anchor_text(text) and adjacent:
             resolved.append(replace(block, role=block.role or "formula_anchor"))
             continue
         if _is_text_swallowed_by_formula(block, formula_blocks):
@@ -261,7 +117,7 @@ def group_blocks_into_lines(
         best_line: list[MathCraftBlock] | None = None
         best_overlap = 0.0
         for line in lines:
-            line_box = _union_box([item.box for item in line])
+            line_box = union_box([item.box for item in line])
             if not _same_layout_region(
                 line[0],
                 block,
@@ -369,7 +225,7 @@ def merge_blocks_text(
     line_texts: list[str] = []
     for line in lines:
         if (
-            _line_role(line, _union_box([block.box for block in line]), image_size=None)
+            _line_role(line, union_box([block.box for block in line]), image_size=None)
             in _CONTENT_NOISE_ROLES
         ):
             continue
@@ -406,7 +262,7 @@ def _annotate_lines(
 ) -> tuple[_LineInfo, ...]:
     base_infos: list[_LineInfo] = []
     for line in lines:
-        line_box = _union_box([block.box for block in line])
+        line_box = union_box([block.box for block in line])
         column = _line_column(line, line_box, two_column_layout=two_column_layout)
         is_display = _is_display_formula_line(line, image_size=image_size)
         role = _line_role(line, line_box, image_size=image_size)
@@ -482,14 +338,6 @@ def _should_merge_line_into_paragraph(
     if _BLOCK_LEAD_RE.match(current_text):
         return False
     return text.endswith("-") or not _TERMINAL_RE.search(text)
-
-
-def _union_box(boxes: list[Box4P]) -> Box4P:
-    x1 = min(box_to_xyxy(box)[0] for box in boxes)
-    y1 = min(box_to_xyxy(box)[1] for box in boxes)
-    x2 = max(box_to_xyxy(box)[2] for box in boxes)
-    y2 = max(box_to_xyxy(box)[3] for box in boxes)
-    return xyxy_to_box(x1, y1, x2, y2)
 
 
 def _box_x1_x2(box: Box4P) -> tuple[float, float]:
@@ -639,7 +487,7 @@ def _line_sort_key(
     two_column_layout: bool,
 ) -> tuple[float, float, float, float]:
     first = line[0]
-    x1, y1, _x2, _y2 = box_to_xyxy(_union_box([item.box for item in line]))
+    x1, y1, _x2, _y2 = box_to_xyxy(union_box([item.box for item in line]))
     page = first.page_index if first.page_index is not None else 0
     column = _block_column(first) if two_column_layout else 0
     return float(page), float(column), y1, x1
@@ -668,7 +516,7 @@ def _same_layout_region(
         _is_display_formula_like(first) or _is_display_formula_like(second)
     ):
         return _block_column(first) == _block_column(second) and any(
-            item.kind == "text" and _is_formula_label_text(item.text.strip())
+            item.kind == "text" and is_formula_label_text(item.text.strip())
             for item in (first, second)
         )
     if _block_column(first) == _block_column(second):
@@ -962,11 +810,11 @@ def _is_display_formula_block(
     return (x2 - x1) >= float(image_size[0]) * 0.35
 
 
-def _is_formula_anchor_text(text: str) -> bool:
+def is_formula_anchor_text(text: str) -> bool:
     return bool(_FORMULA_ANCHOR_RE.match(text.strip()))
 
 
-def _is_formula_label_text(text: str) -> bool:
+def is_formula_label_text(text: str) -> bool:
     return bool(_FORMULA_LABEL_RE.match(text.strip()))
 
 
@@ -1009,7 +857,7 @@ def _is_text_swallowed_by_formula(
     text = block.text.strip()
     if not text:
         return True
-    if _is_formula_anchor_text(text) or _is_formula_label_text(text):
+    if is_formula_anchor_text(text) or is_formula_label_text(text):
         return False
     for formula in formula_blocks:
         if overlap_ratio(block.box, formula.box, denominator="first") >= 0.82:

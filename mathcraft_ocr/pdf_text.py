@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from itertools import groupby
 
-from .layout import box_to_xyxy, overlap_ratio
+from .geometry import box_to_xyxy, overlap_ratio
 from .protocol import PdfGlyph, PdfTextLine, unreliable_pdf_character
 from .results import MathCraftBlock
 

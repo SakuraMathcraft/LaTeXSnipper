@@ -25,6 +25,7 @@ from recognition.pdf_text import visible_pdf_text
 from recognition.postprocessing.mathcraft_document import MathCraftMarkdownDocument
 
 logger = logging.getLogger("latexsnipper.recognition.workers")
+_EMPTY_PAGE_CODES = frozenset({"empty_content", "empty_formula", "empty_text"})
 
 
 class PredictionWorker(QObject):
@@ -172,8 +173,10 @@ class PdfPredictWorker(QObject):
             pass
 
         render_queue = queue.Queue(maxsize=1)
+        render_stop = threading.Event()
         render_thread = threading.Thread(
-            target=lambda: self._render_pages(fitz, page_indices, render_queue),
+            target=self._render_pages,
+            args=(fitz, page_indices, render_queue, render_stop),
             name="MathCraftPdfRenderPrefetch",
             daemon=True,
         )
@@ -200,9 +203,10 @@ class PdfPredictWorker(QObject):
                     _set_elapsed()
                     self.failed.emit(CANCELED_WORKER_MESSAGE)
                     return
-                result["page_index"] = page_index + 1
-                result.setdefault("image_size", img.size)
-                document.append(result)
+                if result is not None:
+                    result["page_index"] = page_index + 1
+                    result.setdefault("image_size", img.size)
+                    document.append(result)
                 self.progress.emit(progress_index + 1, total)
         except Exception as exc:
             _set_elapsed()
@@ -211,6 +215,8 @@ class PdfPredictWorker(QObject):
                 return
             self.failed.emit(str(exc))
             return
+        finally:
+            render_stop.set()
 
         content = document.render()
         if not content.strip():
@@ -223,8 +229,10 @@ class PdfPredictWorker(QObject):
     def _cancel_requested(self) -> bool:
         return self._cancelled
 
-    def _put_render_item(self, render_queue: queue.Queue, item) -> bool:
-        while not self._cancelled:
+    def _put_render_item(
+        self, render_queue: queue.Queue, item, render_stop: threading.Event
+    ) -> bool:
+        while not self._cancelled and not render_stop.is_set():
             try:
                 render_queue.put(item, timeout=0.1)
                 return True
@@ -233,7 +241,11 @@ class PdfPredictWorker(QObject):
         return False
 
     def _render_pages(
-        self, fitz, page_indices: list[int], render_queue: queue.Queue
+        self,
+        fitz,
+        page_indices: list[int],
+        render_queue: queue.Queue,
+        render_stop: threading.Event,
     ) -> None:
         render_doc = None
         try:
@@ -252,7 +264,7 @@ class PdfPredictWorker(QObject):
                 | fitz.TEXT_PRESERVE_LIGATURES
             )
             for progress_index, page_index in enumerate(page_indices):
-                if self._cancelled:
+                if self._cancelled or render_stop.is_set():
                     break
                 page = render_doc.load_page(page_index)
                 pdf_text_lines = None
@@ -272,11 +284,12 @@ class PdfPredictWorker(QObject):
                 if not self._put_render_item(
                     render_queue,
                     (progress_index, page_index, img, pdf_text_lines),
+                    render_stop,
                 ):
                     return
-            self._put_render_item(render_queue, None)
+            self._put_render_item(render_queue, None, render_stop)
         except Exception as exc:
-            self._put_render_item(render_queue, exc)
+            self._put_render_item(render_queue, exc, render_stop)
         finally:
             try:
                 if render_doc is not None:
@@ -286,7 +299,7 @@ class PdfPredictWorker(QObject):
 
     def _predict_page(
         self, img: Image.Image, pdf_text_lines: list[PdfTextLine] | None
-    ) -> dict:
+    ) -> dict | None:
         mode = {
             "mathcraft": "formula",
             "mathcraft_text": "text",
@@ -314,6 +327,8 @@ class PdfPredictWorker(QObject):
         item = snapshot["items"][0]
         if item["state"] != "completed":
             error = item.get("error") or {}
+            if error.get("code") in _EMPTY_PAGE_CODES:
+                return None
             raise RuntimeError(
                 recognition_error_code_message(error.get("code"), "mathcraft")
             )

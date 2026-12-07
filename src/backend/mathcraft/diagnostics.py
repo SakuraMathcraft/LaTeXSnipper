@@ -108,7 +108,7 @@ def classify_mathcraft_failure(detail: str) -> dict[str, str]:
             "UNSUPPORTED_MODE",
             "识别模式不支持",
             "当前 MathCraft OCR 版本不支持该识别模式。",
-            f"请求了 MathCraft v1 未支持的模式: {raw[:300]}",
+            f"请求了当前 MathCraft OCR 不支持的操作或预热配置: {raw[:300]}",
         )
     if "timeout" in lower or "运行进程超时" in raw:
         return _pack(
