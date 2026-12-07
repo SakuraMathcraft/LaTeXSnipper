@@ -6,10 +6,22 @@ from PIL import Image
 
 from mathcraft_ocr.formula_lines import split_formula_line_groups
 from mathcraft_ocr.image import (
+    content_region,
     load_image_rgb,
     normalize_formula_polarity,
     prepare_formula_image,
 )
+from mathcraft_ocr.providers import ProviderInfo
+
+
+def test_content_region_tolerates_antialiased_canvas_edges_in_both_polarities():
+    image = np.full((150, 560, 3), 255, dtype=np.uint8)
+    image[35:125, 39:521] = 220
+    image[36:124, 40:520] = 0
+    for x in range(70, 490, 12):
+        image[69:82, x : x + 4] = 255
+
+    assert content_region(image) == content_region(255 - image) == (43, 39, 517, 121)
 
 
 def formula_strip():
@@ -124,7 +136,7 @@ def test_wide_matrix_keeps_all_rows_and_columns_together(dark):
 
 
 def test_dark_formula_whole_line_retry_keeps_normalized_pixels(monkeypatch, tmp_path):
-    import mathcraft_ocr.runtime as runtime_mod
+    import mathcraft_ocr.formula_pipeline as formula_pipeline
 
     image = formula_strip()
     expected_groups = split_formula_line_groups(image)
@@ -140,12 +152,18 @@ def test_dark_formula_whole_line_retry_keeps_normalized_pixels(monkeypatch, tmp_
         seen_retries.append(image)
         return ("x+y", 0.99)
 
-    monkeypatch.setattr(runtime_mod, "recognize_formula_images", recognize_images)
-    monkeypatch.setattr(runtime_mod, "recognize_formula_image", recognize_image)
-    runtime = runtime_mod.MathCraftRuntime(auto_download=False)
-    result = runtime._recognize_formula_rgb(
-        255 - image, None, model_dir=tmp_path, max_new_tokens=256
+    monkeypatch.setattr(formula_pipeline, "recognize_formula_images", recognize_images)
+    monkeypatch.setattr(formula_pipeline, "recognize_formula_image", recognize_image)
+    provider = ProviderInfo(
+        available_providers=("CPUExecutionProvider",),
+        active_provider="CPUExecutionProvider",
+        device="cpu",
+        gpu_requested=False,
+        gpu_runtime_ok=False,
     )
+    result = formula_pipeline.FormulaPipeline(
+        tmp_path, provider, "auto", 256
+    ).recognize(255 - image)
 
     assert result == ("x+y", 0.99)
     assert len(seen_batches) == len(seen_retries) == 1
@@ -164,7 +182,9 @@ def test_dark_formula_whole_line_retry_keeps_normalized_pixels(monkeypatch, tmp_
 def test_mixed_detectors_share_normalized_image(monkeypatch, tmp_path, dark):
     from types import SimpleNamespace
 
+    import mathcraft_ocr.mixed_pipeline as mixed_pipeline_mod
     import mathcraft_ocr.runtime as runtime_mod
+    import mathcraft_ocr.text_pipeline as text_pipeline_mod
 
     image = np.full((40, 200, 3), 255, dtype=np.uint8)
     image[10:25, 10:20] = (30, 60, 90)
@@ -185,7 +205,10 @@ def test_mixed_detectors_share_normalized_image(monkeypatch, tmp_path, dark):
     def detect_text(bgr, *_args):
         seen.append("text")
         assert np.array_equal(bgr, image[:, :, ::-1])
-        return np.array([[[8, 8], [180, 8], [180, 30], [8, 30]]]), (0.99,)
+        return (
+            [np.array([[8, 8], [180, 8], [180, 30], [8, 30]], dtype=np.float32)],
+            (0.99,),
+        )
 
     monkeypatch.setattr(
         runtime_mod.MathCraftRuntime, "_warmup_selected_models", lambda *_args: plan
@@ -193,10 +216,10 @@ def test_mixed_detectors_share_normalized_image(monkeypatch, tmp_path, dark):
     monkeypatch.setattr(
         runtime_mod.MathCraftRuntime, "_rec_batch_num", lambda *_args: 1
     )
-    monkeypatch.setattr(runtime_mod, "detect_formula_boxes", detect_formulas)
-    monkeypatch.setattr(runtime_mod, "detect_text_boxes", detect_text)
+    monkeypatch.setattr(mixed_pipeline_mod, "detect_formula_boxes", detect_formulas)
+    monkeypatch.setattr(text_pipeline_mod, "detect_text_boxes", detect_text)
     monkeypatch.setattr(
-        runtime_mod,
+        text_pipeline_mod,
         "recognize_pp_text_lines",
         lambda *_args, **_kwargs: [("text", 0.99)],
     )

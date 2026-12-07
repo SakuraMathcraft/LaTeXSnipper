@@ -6,7 +6,7 @@
 
 ## 用户手册
 
-*适用于 v3.4.0-LTS*
+*适用于 v3.5.0-LTS*
 
 ---
 
@@ -1801,7 +1801,7 @@ python -m mathcraft_ocr ocr page.png --profile mixed --provider auto --output re
 
 ### 模型集与识别配置
 
-MathCraft OCR 运行时版本为 `0.3.4`，桌面模型来自 [MathCraft Models v2.0.0](https://github.com/SakuraMathcraft/MathCraft-Models/releases/tag/v2.0.0)。每种桌面发行版都包含以下模型组件，两版共用文字模型：
+MathCraft OCR 运行时版本为 `0.3.5`，桌面模型来自 [MathCraft Models v2.0.0](https://github.com/SakuraMathcraft/MathCraft-Models/releases/tag/v2.0.0)。每种桌面发行版都包含以下模型组件，两版共用文字模型：
 
 - 公式检测器 — 数学公式区域检测。
 - 公式识别器 — 公式到 LaTeX 识别，由 encoder、cross-KV 和单步 decoder 三个 ONNX 图组成。

@@ -262,6 +262,7 @@ def test_pdf_job_passes_the_native_layer_and_returns_the_structured_result():
     try:
         worker = PdfPredictWorker(coordinator, "", [0], "mathcraft_mixed", "markdown")
         page = worker._predict_page(Image.new("RGB", (500, 600)), lines)
+        assert page is not None
         assert page["blocks"] == [{"text": "Title", "heading_level": 1}]
         assert page["image_size"] == [500, 600]
     finally:

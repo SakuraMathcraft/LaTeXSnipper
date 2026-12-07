@@ -1,14 +1,15 @@
+"""Segment formula images into rows and wide-line crops."""
+
 from __future__ import annotations
 
-import re
-from collections import deque
-from collections.abc import Sequence
+from collections.abc import Callable, Iterator, Sequence
 from dataclasses import dataclass
 
+import cv2
 import numpy as np
 
 from .image import normalize_formula_polarity
-from .latex_alignment import align_latex_relation_lines
+from .ink import ink_mask, merge_close_bands, row_bands
 
 
 @dataclass(frozen=True)
@@ -22,11 +23,6 @@ class FormulaLineGroup:
     crops: tuple[FormulaLineCrop, ...]
 
 
-_BEGIN_END_RE = re.compile(r"\\(?:begin|end)\s*\{[^{}]+\}(?:\s*\{[^{}]*\})?")
-_LEFT_RIGHT_TOKEN_RE = re.compile(r"\\(left|right)(?![A-Za-z])")
-_INVISIBLE_LEFT_RIGHT_RE = re.compile(r"\\(?:left|right)(?![A-Za-z])\s*\.")
-_LEFT_RIGHT_PREFIX_RE = re.compile(r"\\(?:left|right)(?![A-Za-z])\s*")
-_ROW_BREAK_RE = re.compile(r"(?<!\\)(?:\\\\)+")
 _WIDE_LINE_ASPECT_RATIO = 7.0
 
 
@@ -34,11 +30,15 @@ def formula_boxes_ink_coverage(
     image_rgb: np.ndarray,
     boxes: Sequence[tuple[tuple[float, float], ...]],
 ) -> float:
-    mask = _ink_mask(_as_rgb_array(image_rgb))
+    return box_ink_coverage(ink_mask(_as_rgb_array(image_rgb)), boxes)
+
+
+def box_ink_coverage(
+    mask: np.ndarray, boxes: Sequence[Sequence[Sequence[float]]]
+) -> float:
     ink_count = int(mask.sum())
     if ink_count == 0 or not boxes:
         return 0.0
-
     height, width = mask.shape
     covered = np.zeros_like(mask, dtype=bool)
     for box in boxes:
@@ -55,52 +55,71 @@ def formula_boxes_ink_coverage(
 
 def split_formula_line_crops(image_rgb: np.ndarray) -> tuple[FormulaLineCrop, ...]:
     rgb = _as_rgb_array(image_rgb)
-    return _split_formula_rows(rgb)
+    return split_formula_rows(rgb)
+
+
+def split_formula_note_rows(
+    rgb: np.ndarray, gaps: list[tuple[int, int]]
+) -> tuple[FormulaLineCrop, ...]:
+    mask = ink_mask(rgb)
+    density = mask.sum(axis=1)
+    cuts = [0]
+    for top, bottom in gaps:
+        top, bottom = max(cuts[-1] + 8, top), min(rgb.shape[0] - 8, bottom)
+        if top > bottom:
+            return ()
+        cut = top + int(np.argmin(density[top : bottom + 1]))
+        if density[cut] > 2:
+            return ()
+        cuts.append(cut)
+    cuts.append(rgb.shape[0])
+    rows = [
+        _crop_line(rgb, mask, top, bottom - 1, top, bottom)
+        for top, bottom in zip(cuts, cuts[1:], strict=False)
+    ]
+    return tuple(row for row in rows if row is not None)
 
 
 def split_formula_line_groups(image_rgb: np.ndarray) -> tuple[FormulaLineGroup, ...]:
     rgb = _as_rgb_array(image_rgb)
-    rows = _split_formula_rows(rgb)
-    if not rows:
-        full_crop = FormulaLineCrop(
-            image=rgb.copy(),
-            box=(0, 0, int(rgb.shape[1]), int(rgb.shape[0])),
-        )
-        segments = _split_wide_line_segments(full_crop)
-        return (FormulaLineGroup(crops=segments),) if len(segments) > 1 else ()
-    return tuple(FormulaLineGroup(crops=_split_wide_line_segments(row)) for row in rows)
+    return group_formula_rows(rgb, split_formula_rows(rgb))
 
 
-def compose_aligned_formula(lines: list[str] | tuple[str, ...]) -> str:
-    cleaned = [_clean_formula_line(line) for line in lines]
-    cleaned = [line for line in cleaned if line]
-    if len(cleaned) <= 1:
-        return cleaned[0] if cleaned else ""
-    body = " \\\\\n".join(align_latex_relation_lines(cleaned))
-    return "\\begin{aligned}\n" + body + "\n\\end{aligned}"
+def group_formula_rows(
+    rgb: np.ndarray,
+    rows: Sequence[FormulaLineCrop],
+    *,
+    minimum_aspect: float = _WIDE_LINE_ASPECT_RATIO,
+    make_mask: Callable[[np.ndarray], np.ndarray] = ink_mask,
+) -> tuple[FormulaLineGroup, ...]:
+    """Cut long rows at whitespace and keep their formula grouping."""
 
+    def segments(row: FormulaLineCrop) -> tuple[FormulaLineCrop, ...]:
+        height, width = row.image.shape[:2]
+        if width < minimum_aspect * height:
+            return (row,)
+        return _split_wide_line_segments(row, make_mask=make_mask)
 
-def compose_formula_line(segments: list[str] | tuple[str, ...]) -> str:
-    cleaned = [_strip_formula_wrappers(segment) for segment in segments]
-    line = " ".join(segment for segment in cleaned if segment).strip()
-    return _make_tex_groups_render_safe(
-        _make_alignment_tabs_render_safe(
-            _make_double_scripts_render_safe(_make_left_right_render_safe(line))
-        )
-    )
-
-
-def _split_formula_rows(rgb: np.ndarray) -> tuple[FormulaLineCrop, ...]:
+    if rows:
+        return tuple(FormulaLineGroup(segments(row)) for row in rows)
     height, width = rgb.shape[:2]
-    if height < 72 or width < 24:
+    groups = segments(FormulaLineCrop(rgb, (0, 0, width, height)))
+    return (FormulaLineGroup(groups),) if len(groups) > 1 else ()
+
+
+def split_formula_rows(
+    rgb: np.ndarray, *, min_height: int = 72
+) -> tuple[FormulaLineCrop, ...]:
+    height, width = rgb.shape[:2]
+    if height < min_height or width < 24:
         return ()
 
-    mask = _ink_mask(rgb)
+    mask = ink_mask(rgb)
     row_counts = mask.sum(axis=1)
     row_threshold = max(3, int(round(width * 0.006)))
     row_has_ink = row_counts >= row_threshold
-    bands = _row_bands(row_has_ink)
-    bands = _merge_close_bands(
+    bands = row_bands(row_has_ink)
+    bands = merge_close_bands(
         bands, max_gap=max(3, min(14, int(round(height * 0.018))))
     )
     bands = [
@@ -109,17 +128,51 @@ def _split_formula_rows(rgb: np.ndarray) -> tuple[FormulaLineCrop, ...]:
         if _band_looks_like_formula_row(mask, top, bottom, image_width=width)
     ]
     bands = _filter_annotation_bands(mask, bands, image_width=width)
+    bands = _keep_fraction_bands_together(mask, bands)
     if _looks_like_compact_fraction_split(
         mask, bands, image_width=width, image_height=height
     ):
         return ()
     if len(bands) < 2:
         return ()
+    if _has_spanning_left_delimiter(mask, bands):
+        return ()
 
-    return tuple(
-        crop
-        for crop in (_crop_line(rgb, mask, top, bottom) for top, bottom in bands)
-        if crop is not None
+    cuts: list[int | None] = [None]
+    for (_, bottom), (top, _) in zip(bands, bands[1:], strict=False):
+        empty_rows = np.flatnonzero(row_counts[bottom + 1 : top] == 0) + bottom + 1
+        midpoint = (bottom + top + 1) // 2
+        # Preserve isolated strokes between the bands when no blank row exists.
+        cuts.append(
+            int(empty_rows[np.argmin(abs(empty_rows - midpoint))])
+            if empty_rows.size
+            else None
+        )
+    cuts.append(None)
+    crops = (
+        _crop_line(rgb, mask, top, bottom, min_y, max_y)
+        for (top, bottom), min_y, max_y in zip(bands, cuts, cuts[1:], strict=False)
+    )
+    return tuple(crop for crop in crops if crop is not None)
+
+
+def _has_spanning_left_delimiter(
+    mask: np.ndarray, bands: list[tuple[int, int]]
+) -> bool:
+    first_top, first_bottom = bands[0]
+    last_top, last_bottom = bands[-1]
+    span = last_bottom - first_top + 1
+    left = int(np.flatnonzero(mask.any(axis=0))[0])
+    edge = mask[:, left : left + max(8, round(span * 0.35))]
+    _, _, stats, _ = cv2.connectedComponentsWithStats(edge.astype(np.uint8))
+    return any(
+        x <= max(2, span * 0.05)
+        and height >= span * 0.65
+        and 2 <= width <= height * 0.3
+        and x + width < edge.shape[1]
+        and y <= (first_top + first_bottom) / 2
+        and y + height >= (last_top + last_bottom) / 2
+        for x, y, width, height, _ in stats[1:]
     )
 
 
@@ -133,104 +186,6 @@ def _as_rgb_array(image_rgb: np.ndarray) -> np.ndarray:
     else:
         raise ValueError(f"unsupported formula image shape: {array.shape}")
     return normalize_formula_polarity(array.astype(np.uint8, copy=False))
-
-
-def _ink_mask(rgb: np.ndarray) -> np.ndarray:
-    gray = (
-        0.299 * rgb[:, :, 0].astype(np.float32)
-        + 0.587 * rgb[:, :, 1].astype(np.float32)
-        + 0.114 * rgb[:, :, 2].astype(np.float32)
-    )
-    background = float(np.percentile(gray, 95))
-    threshold = min(245.0, max(80.0, background - 28.0))
-    mask = gray < threshold
-    mask = _remove_dark_outer_frame(mask)
-
-    height, width = mask.shape
-    border = max(1, min(height, width) // 80)
-    if border:
-        mask[:border, :] = False
-        mask[-border:, :] = False
-        mask[:, :border] = False
-        mask[:, -border:] = False
-    return mask
-
-
-def _remove_dark_outer_frame(mask: np.ndarray) -> np.ndarray:
-    height, width = mask.shape
-    corner_size = max(4, min(height, width) // 30)
-    corners = (
-        mask[:corner_size, :corner_size],
-        mask[:corner_size, -corner_size:],
-        mask[-corner_size:, :corner_size],
-        mask[-corner_size:, -corner_size:],
-    )
-    dark_corners = sum(float(corner.mean()) >= 0.25 for corner in corners)
-    if dark_corners < 3:
-        return mask
-
-    connected = np.zeros_like(mask, dtype=bool)
-    pending: deque[tuple[int, int]] = deque()
-    for y_start, x_start in (
-        (0, 0),
-        (0, width - corner_size),
-        (height - corner_size, 0),
-        (height - corner_size, width - corner_size),
-    ):
-        points = np.argwhere(
-            mask[y_start : y_start + corner_size, x_start : x_start + corner_size]
-        )
-        for y_offset, x_offset in points:
-            y = y_start + int(y_offset)
-            x = x_start + int(x_offset)
-            if connected[y, x]:
-                continue
-            connected[y, x] = True
-            pending.append((y, x))
-
-    while pending:
-        y, x = pending.popleft()
-        for next_y in range(max(0, y - 1), min(height, y + 2)):
-            for next_x in range(max(0, x - 1), min(width, x + 2)):
-                if connected[next_y, next_x] or not mask[next_y, next_x]:
-                    continue
-                connected[next_y, next_x] = True
-                pending.append((next_y, next_x))
-
-    if int(connected.sum()) < max(32, int(round(mask.size * 0.0005))):
-        return mask
-    return mask & ~connected
-
-
-def _row_bands(row_has_ink: np.ndarray) -> list[tuple[int, int]]:
-    bands: list[tuple[int, int]] = []
-    start: int | None = None
-    for index, has_ink in enumerate(row_has_ink.tolist()):
-        if has_ink and start is None:
-            start = index
-        elif not has_ink and start is not None:
-            bands.append((start, index - 1))
-            start = None
-    if start is not None:
-        bands.append((start, len(row_has_ink) - 1))
-    return bands
-
-
-def _merge_close_bands(
-    bands: list[tuple[int, int]],
-    *,
-    max_gap: int,
-) -> list[tuple[int, int]]:
-    if not bands:
-        return []
-    merged = [bands[0]]
-    for top, bottom in bands[1:]:
-        prev_top, prev_bottom = merged[-1]
-        if top - prev_bottom - 1 <= max_gap:
-            merged[-1] = (prev_top, bottom)
-        else:
-            merged.append((top, bottom))
-    return merged
 
 
 def _band_looks_like_formula_row(
@@ -302,9 +257,130 @@ def _filter_annotation_bands(
         left_aligned = any(
             abs(left - strong_left) <= aligned_tolerance for strong_left in strong_lefts
         )
-        if height >= minimum_context_height and left_aligned:
+        if left_aligned and (
+            height >= minimum_context_height
+            or _starts_with_equals(mask[top : bottom + 1])
+        ):
             kept.append((top, bottom))
     return kept
+
+
+def _starts_with_equals(row: np.ndarray) -> bool:
+    columns = row_bands(np.asarray(row.any(axis=0)))
+    if len(columns) < 2:
+        return False
+    left, right = columns[0]
+    width = right - left + 1
+    if width < 5 or width > row.shape[0] * 1.5:
+        return False
+    strokes = row[:, left : right + 1].sum(axis=1)
+    bands = row_bands(np.asarray(strokes >= width * 0.65))
+    if len(bands) != 2:
+        return False
+    (first_top, first_bottom), (second_top, second_bottom) = bands
+    gap = second_top - first_bottom - 1
+    return (
+        first_bottom - first_top + 1 <= width * 0.25
+        and second_bottom - second_top + 1 <= width * 0.25
+        and second_bottom - first_top + 1 <= width * 0.8
+        and not np.any(strokes[first_bottom + 1 : second_top])
+        and gap >= 1
+    )
+
+
+def _keep_fraction_bands_together(
+    mask: np.ndarray, bands: list[tuple[int, int]]
+) -> list[tuple[int, int]]:
+    if len(bands) < 2:
+        return bands
+    minimum_span = max(24, round(mask.shape[1] * 0.30))
+    joined = [bands[0]]
+    for (upper_top, upper_bottom), (lower_top, lower_bottom) in zip(
+        bands, bands[1:], strict=False
+    ):
+        # A baseline can sit alongside the bar, making the lower projection
+        # band start above the bar even when the numerator is in another band.
+        reach = max(2, round((lower_bottom - lower_top + 1) * 0.27))
+        gap = lower_top - upper_bottom
+        if gap > max(8, reach):
+            bridge = _nested_fraction_crosses_gap(
+                mask, (upper_top, upper_bottom), (lower_top, lower_bottom)
+            )
+        else:
+            bridge = False
+            for row, left, right in _thin_horizontal_spans(
+                mask,
+                max(upper_top + 3, upper_bottom - 2),
+                min(lower_top + reach, lower_bottom - 2) + 1,
+                minimum_span,
+            ):
+                span = right - left + 1
+                minimum_columns = max(5, round(span * 0.09))
+                upper = mask[upper_top : row - 2, left : right + 1]
+                lower = mask[row + 3 : lower_bottom + 1, left : right + 1]
+                if all(
+                    np.count_nonzero(side.any(axis=0)) >= minimum_columns
+                    and np.count_nonzero(side.any(axis=1)) >= 4
+                    for side in (upper, lower)
+                ):
+                    bridge = True
+                    break
+        if bridge:
+            joined[-1] = joined[-1][0], lower_bottom
+        else:
+            joined.append((lower_top, lower_bottom))
+    return joined
+
+
+def _thin_horizontal_spans(
+    mask: np.ndarray, start: int, stop: int, minimum_span: int
+) -> Iterator[tuple[int, int, int]]:
+    for row in range(max(3, start), min(stop, mask.shape[0] - 3)):
+        for left, right in row_bands(mask[row]):
+            span = right - left + 1
+            if span >= minimum_span:
+                adjacent = mask[row - 3 : row + 4, left : right + 1].sum(axis=1)
+                if np.count_nonzero(adjacent >= span * 0.75) <= 3:
+                    yield row, left, right
+
+
+def _nested_fraction_crosses_gap(
+    mask: np.ndarray, upper: tuple[int, int], lower: tuple[int, int]
+) -> bool:
+    upper_top, upper_bottom = upper
+    lower_top, lower_bottom = lower
+    lower_height = lower_bottom - lower_top + 1
+    if lower_top - upper_bottom > lower_height * 0.65:
+        return False
+
+    minimum_span = max(24, round(mask.shape[1] * 0.15))
+    upper_bars = tuple(
+        _thin_horizontal_spans(
+            mask,
+            max(upper_top, upper_bottom - lower_height // 2),
+            upper_bottom + 1,
+            minimum_span,
+        )
+    )
+    if not upper_bars:
+        return False
+    lower_bars = _thin_horizontal_spans(
+        mask, lower_top, lower_top + lower_height // 2, minimum_span
+    )
+    for row, left, right in lower_bars:
+        span = right - left + 1
+        denominator = mask[row + 3 : lower_bottom + 1, left : right + 1]
+        if np.count_nonzero(denominator.any(axis=1)) < 4:
+            continue
+        for parent_row, parent_left, parent_right in upper_bars:
+            if left - parent_left < span * 0.25 or abs(right - parent_right) > max(
+                3, round(span * 0.07)
+            ):
+                continue
+            numerator = mask[parent_row + 3 : row - 2, left : right + 1]
+            if np.count_nonzero(numerator.any(axis=1)) >= 4:
+                return True
+    return False
 
 
 def _looks_like_compact_fraction_split(
@@ -374,6 +450,8 @@ def _crop_line(
     mask: np.ndarray,
     top: int,
     bottom: int,
+    min_y: int | None,
+    max_y: int | None,
 ) -> FormulaLineCrop | None:
     height, width = rgb.shape[:2]
     band_mask = mask[top : bottom + 1, :]
@@ -385,8 +463,8 @@ def _crop_line(
     x2 = int(points[:, 1].max())
     y_pad = max(5, int(round((bottom - top + 1) * 0.22)))
     x_pad = max(8, int(round(width * 0.015)))
-    crop_top = max(0, top - y_pad)
-    crop_bottom = min(height, bottom + y_pad + 1)
+    crop_top = max(0 if min_y is None else min_y, top - y_pad)
+    crop_bottom = min(height if max_y is None else max_y, bottom + y_pad + 1)
     crop_left = max(0, x1 - x_pad)
     crop_right = min(width, x2 + x_pad + 1)
     if crop_bottom - crop_top < 8 or crop_right - crop_left < 12:
@@ -397,18 +475,20 @@ def _crop_line(
     )
 
 
-def _split_wide_line_segments(line: FormulaLineCrop) -> tuple[FormulaLineCrop, ...]:
+def _split_wide_line_segments(
+    line: FormulaLineCrop, *, make_mask: Callable[[np.ndarray], np.ndarray] = ink_mask
+) -> tuple[FormulaLineCrop, ...]:
     height, width = line.image.shape[:2]
     if width < 220 or width / max(1, height) < _WIDE_LINE_ASPECT_RATIO:
         return (line,)
 
-    mask = _ink_mask(line.image)
+    mask = make_mask(line.image)
     if _has_large_vertical_delimiter(mask):
         return (line,)
 
     # A cut must cross actual whitespace, including at superscript height.
     column_has_ink = np.asarray(mask.any(axis=0))
-    ink_bands = _row_bands(column_has_ink)
+    ink_bands = row_bands(column_has_ink)
     if len(ink_bands) < 2:
         return (line,)
 
@@ -442,7 +522,9 @@ def _split_wide_line_segments(line: FormulaLineCrop) -> tuple[FormulaLineCrop, .
     left = 0
     base_left, base_top, _base_right, _base_bottom = line.box
     for right in [*split_points, width]:
-        segment = _crop_segment(line.image[:, left:right], left, base_left, base_top)
+        segment = _crop_segment(
+            line.image[:, left:right], left, base_left, base_top, make_mask
+        )
         if segment is not None:
             segments.append(segment)
         left = right
@@ -474,8 +556,9 @@ def _crop_segment(
     offset_x: int,
     base_left: int,
     base_top: int,
+    make_mask: Callable[[np.ndarray], np.ndarray],
 ) -> FormulaLineCrop | None:
-    mask = _ink_mask(segment_rgb)
+    mask = make_mask(segment_rgb)
     points = np.argwhere(mask)
     if points.size == 0:
         return None
@@ -495,206 +578,3 @@ def _crop_segment(
             base_top + y2,
         ),
     )
-
-
-def _clean_formula_line(line: str) -> str:
-    return _make_tex_groups_render_safe(
-        _make_alignment_tabs_render_safe(
-            _make_double_scripts_render_safe(
-                _make_left_right_render_safe(_strip_formula_wrappers(line))
-            )
-        )
-    )
-
-
-def _strip_formula_wrappers(line: str) -> str:
-    text = str(line or "").strip()
-    text = _BEGIN_END_RE.sub("", text).strip()
-    return _strip_outer_group(text)
-
-
-def _make_left_right_render_safe(text: str) -> str:
-    if _contains_row_break(text) and _LEFT_RIGHT_TOKEN_RE.search(text):
-        text = _INVISIBLE_LEFT_RIGHT_RE.sub("", text)
-        return _LEFT_RIGHT_PREFIX_RE.sub("", text).strip()
-    if _left_right_tokens_are_balanced(text):
-        return text
-    text = _INVISIBLE_LEFT_RIGHT_RE.sub("", text)
-    return _LEFT_RIGHT_PREFIX_RE.sub("", text).strip()
-
-
-def _left_right_tokens_are_balanced(text: str) -> bool:
-    depth = 0
-    for match in _LEFT_RIGHT_TOKEN_RE.finditer(text):
-        if match.group(1) == "left":
-            depth += 1
-            continue
-        depth -= 1
-        if depth < 0:
-            return False
-    return depth == 0
-
-
-def _make_tex_groups_render_safe(text: str) -> str:
-    text, missing_closers = _balance_tex_groups(text)
-    if missing_closers <= 0:
-        return text
-    return f"{text}{'}' * missing_closers}"
-
-
-def _balance_tex_groups(text: str) -> tuple[str, int]:
-    depth = 0
-    chars: list[str] = []
-    for index, char in enumerate(text):
-        if char not in "{}" or _is_escaped(text, index):
-            chars.append(char)
-            continue
-        if char == "{":
-            depth += 1
-            chars.append(char)
-        elif depth > 0:
-            depth -= 1
-            chars.append(char)
-    return "".join(chars).strip(), depth
-
-
-def _is_escaped(text: str, index: int) -> bool:
-    backslashes = 0
-    pos = index - 1
-    while pos >= 0 and text[pos] == "\\":
-        backslashes += 1
-        pos -= 1
-    return backslashes % 2 == 1
-
-
-def _make_alignment_tabs_render_safe(text: str) -> str:
-    if "&" not in text:
-        return text
-    parts: list[str] = []
-    for index, char in enumerate(text):
-        if char == "&" and not _is_escaped(text, index):
-            parts.append(r"\quad ")
-        else:
-            parts.append(char)
-    return "".join(parts).strip()
-
-
-def _contains_row_break(text: str) -> bool:
-    return bool(_ROW_BREAK_RE.search(text))
-
-
-def _make_double_scripts_render_safe(text: str) -> str:
-    index = 0
-    while index < len(text):
-        char = text[index]
-        if char not in "^_" or _is_escaped(text, index):
-            index += 1
-            continue
-        atom_start = _find_scripted_atom_start(text, index)
-        if atom_start is None:
-            index += 1
-            continue
-        atom = text[atom_start:index]
-        if not _atom_has_top_level_script(atom, char):
-            index += 1
-            continue
-        text = f"{text[:atom_start]}{{{atom.rstrip()}}}{text[index:]}"
-        index += 2
-    return text
-
-
-def _find_scripted_atom_start(text: str, script_index: int) -> int | None:
-    pos = _skip_space_left(text, script_index - 1)
-    if pos < 0:
-        return None
-    while True:
-        before_arg = _skip_script_argument_left(text, pos)
-        before_arg = _skip_space_left(text, before_arg)
-        if (
-            before_arg >= 0
-            and text[before_arg] in "^_"
-            and not _is_escaped(text, before_arg)
-        ):
-            pos = _skip_space_left(text, before_arg - 1)
-            if pos < 0:
-                return None
-            continue
-        break
-    return _find_base_start_left(text, pos)
-
-
-def _skip_space_left(text: str, pos: int) -> int:
-    while pos >= 0 and text[pos].isspace():
-        pos -= 1
-    return pos
-
-
-def _skip_script_argument_left(text: str, pos: int) -> int:
-    pos = _skip_space_left(text, pos)
-    if pos < 0:
-        return pos
-    if text[pos] == "}" and not _is_escaped(text, pos):
-        start = _find_matching_open_brace(text, pos)
-        return start - 1 if start is not None else pos - 1
-    if text[pos].isalpha():
-        while pos >= 0 and text[pos].isalpha():
-            pos -= 1
-        if pos >= 0 and text[pos] == "\\":
-            pos -= 1
-        return pos
-    return pos - 1
-
-
-def _find_base_start_left(text: str, pos: int) -> int | None:
-    pos = _skip_space_left(text, pos)
-    if pos < 0:
-        return None
-    if text[pos] == "}" and not _is_escaped(text, pos):
-        start = _find_matching_open_brace(text, pos)
-        return start if start is not None else pos
-    if text[pos].isalpha():
-        while pos >= 0 and text[pos].isalpha():
-            pos -= 1
-        if pos >= 0 and text[pos] == "\\":
-            return pos
-        return pos + 1
-    return pos
-
-
-def _find_matching_open_brace(text: str, close_index: int) -> int | None:
-    depth = 0
-    for index in range(close_index, -1, -1):
-        char = text[index]
-        if char not in "{}" or _is_escaped(text, index):
-            continue
-        if char == "}":
-            depth += 1
-        else:
-            depth -= 1
-            if depth == 0:
-                return index
-    return None
-
-
-def _atom_has_top_level_script(atom: str, script: str) -> bool:
-    depth = 0
-    for index, char in enumerate(atom):
-        if char in "{}" and not _is_escaped(atom, index):
-            depth += 1 if char == "{" else -1
-            depth = max(depth, 0)
-            continue
-        if depth == 0 and char == script and not _is_escaped(atom, index):
-            return True
-    return False
-
-
-def _strip_outer_group(text: str) -> str:
-    stripped = text.strip()
-    if (
-        len(stripped) >= 2
-        and stripped[0] == "{"
-        and stripped[-1] == "}"
-        and not _is_escaped(stripped, len(stripped) - 1)
-    ):
-        return stripped[1:-1].strip()
-    return stripped

@@ -645,7 +645,7 @@ def test_linux_installer_archives_private_copies_of_shared_components(
 
     monkeypatch.setattr(release_installers, "run", create_archive)
     archive = release_installers.linux_installer(
-        layout, output, SimpleNamespace(version="3.4.0", edition="gpu")
+        layout, output, SimpleNamespace(version="1.2.3", edition="gpu")
     )
     assert archive.is_file()
 
