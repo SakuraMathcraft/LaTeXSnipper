@@ -18,6 +18,11 @@ English · [简体中文](README.zh-CN.md)
 
 </div>
 
+> [!IMPORTANT]
+> **3.5.0 LTS is the final stable release of LaTeXSnipper.**
+>
+> 💛 Thank you to everyone who used LaTeXSnipper, shared feedback, or contributed to the project. Future development will focus on [TeXBrains](https://github.com/texbrains).
+
 ---
 
 ## What You Can Do
@@ -74,8 +79,8 @@ LaTeXSnipper Office adds local formula editing and rendering to desktop Microsof
 
 Download the Office add-in for your platform from [GitHub Releases](https://github.com/SakuraMathcraft/LaTeXSnipper/releases/latest).
 
-- **Windows** uses `LaTeXSnipperOffice_<version>_windows_x86_64.exe`. Word supports OLE and OMML, and PowerPoint supports OLE and PNG.
-- **macOS** uses `LaTeXSnipperOffice_<version>_macos_arm64.dmg` on Apple Silicon. Word uses native OMML, and PowerPoint supports PNG and SVG.
+- **Windows**: Word supports OLE and OMML. PowerPoint supports OLE and PNG.
+- **macOS (Apple Silicon)**: Word uses native OMML. PowerPoint supports PNG and SVG.
 
 [Office user guide (Chinese)](user_manual/user_manual.md#加载项介绍与系统要求) · [Platform requirements and source](Office_plugin/README.md) · [Formula workflows](docs/office_plugin_formula_workflows.md)
 

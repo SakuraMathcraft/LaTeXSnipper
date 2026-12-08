@@ -18,6 +18,11 @@
 
 </div>
 
+> [!IMPORTANT]
+> **3.5.0 LTS 是 LaTeXSnipper 的最后一个稳定版本。**
+>
+> 💛 感谢每一位使用 LaTeXSnipper、分享反馈和参与贡献的朋友。接下来的开发将聚焦于 [TeXBrains](https://github.com/texbrains)。
+
 ---
 
 ## 核心功能
@@ -74,8 +79,8 @@ LaTeXSnipper Office 插件支持 Windows 和 macOS 的桌面版 Microsoft Word �
 
 在 [GitHub Releases](https://github.com/SakuraMathcraft/LaTeXSnipper/releases/latest) 单独下载对应平台的 Office 插件安装包。
 
-- **Windows** 使用 `LaTeXSnipperOffice_<version>_windows_x86_64.exe`。Word 支持 OLE 和 OMML，PowerPoint 支持 OLE 和 PNG。
-- **macOS** 在 Apple Silicon 上使用 `LaTeXSnipperOffice_<version>_macos_arm64.dmg`。Word 使用原生 OMML，PowerPoint 支持 PNG 和 SVG。
+- **Windows**：Word 支持 OLE 和 OMML，PowerPoint 支持 OLE 和 PNG。
+- **macOS（Apple Silicon）**：Word 使用原生 OMML，PowerPoint 支持 PNG 和 SVG。
 
 [Office 加载项指南](user_manual/user_manual.md#加载项介绍与系统要求) · [平台要求与源码](Office_plugin/README.md) · [公式工作流](docs/office_plugin_formula_workflows.md)
 
